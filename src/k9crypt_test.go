@@ -43,11 +43,15 @@ func TestVersionedStringRoundTripAndHeader(t *testing.T) {
 		t.Fatal("raw flag must be set by default")
 	}
 
-	if binary.BigEndian.Uint32(decoded[6:10]) != 300 {
+	if decoded[len(constants.PayloadMagic)+2] != constants.CipherAes256Gcm {
+		t.Fatal("cipher ID mismatch")
+	}
+
+	if binary.BigEndian.Uint32(decoded[7:11]) != 300 {
 		t.Fatal("time step mismatch")
 	}
 
-	if int64(binary.BigEndian.Uint64(decoded[10:18])) != issuedAt {
+	if int64(binary.BigEndian.Uint64(decoded[11:19])) != issuedAt {
 		t.Fatal("issuedAt mismatch")
 	}
 
@@ -728,4 +732,427 @@ func stringSlicesEqual(a []string, b []string) bool {
 	}
 
 	return true
+}
+
+func TestV5ChaCha20Poly1305RoundTrip(t *testing.T) {
+	encryptor, err := New("VeryLongSecretKey!@#1234567890")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cipherId := byte(constants.CipherChaCha20Poly1305)
+	encrypted, err := encryptor.EncryptWithOptions("chacha20 poly1305 test", &EncryptOptions{
+		CipherId: &cipherId,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	decoded, err := base64.StdEncoding.DecodeString(encrypted)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if decoded[len(constants.PayloadMagic)] != constants.PayloadVersionV5 {
+		t.Fatal("expected v5 payload version")
+	}
+
+	if decoded[len(constants.PayloadMagic)+2] != constants.CipherChaCha20Poly1305 {
+		t.Fatal("expected chacha20-poly1305 cipher ID")
+	}
+
+	decrypted, err := encryptor.Decrypt(encrypted)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if decrypted != "chacha20 poly1305 test" {
+		t.Fatalf("unexpected plaintext: %q", decrypted)
+	}
+}
+
+func TestV5Aes256GcmRoundTrip(t *testing.T) {
+	encryptor, err := New("VeryLongSecretKey!@#1234567890")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cipherId := byte(constants.CipherAes256Gcm)
+	encrypted, err := encryptor.EncryptWithOptions("aes256 gcm test", &EncryptOptions{
+		CipherId: &cipherId,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	decoded, err := base64.StdEncoding.DecodeString(encrypted)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if decoded[len(constants.PayloadMagic)] != constants.PayloadVersionV5 {
+		t.Fatal("expected v5 payload version")
+	}
+
+	if decoded[len(constants.PayloadMagic)+2] != constants.CipherAes256Gcm {
+		t.Fatal("expected aes-256-gcm cipher ID")
+	}
+
+	decrypted, err := encryptor.Decrypt(encrypted)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if decrypted != "aes256 gcm test" {
+		t.Fatalf("unexpected plaintext: %q", decrypted)
+	}
+}
+
+func TestV5HeaderSizeAndStructure(t *testing.T) {
+	encryptor, err := New("VeryLongSecretKey!@#1234567890")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	encrypted, err := encryptor.Encrypt("v5 structure check")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	decoded, err := base64.StdEncoding.DecodeString(encrypted)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(decoded) < constants.MinV5PayloadSize {
+		t.Fatalf("payload too small: %d < %d", len(decoded), constants.MinV5PayloadSize)
+	}
+
+	// verify v5 header is 19 bytes
+	if !bytes.Equal(decoded[:4], constants.PayloadMagic) {
+		t.Fatal("magic mismatch")
+	}
+
+	if decoded[4] != constants.PayloadVersionV5 {
+		t.Fatal("version mismatch")
+	}
+
+	// cipher ID at offset 6
+	if decoded[6] != constants.CipherAes256Gcm && decoded[6] != constants.CipherChaCha20Poly1305 {
+		t.Fatal("invalid cipher ID")
+	}
+}
+
+func TestV5RejectsTamperedCiphertext(t *testing.T) {
+	encryptor, err := New("VeryLongSecretKey!@#1234567890")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	encrypted, err := encryptor.Encrypt("tamper test")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	decoded, err := base64.StdEncoding.DecodeString(encrypted)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// tamper with ciphertext area (after header+salt+iv)
+	tamperOffset := constants.PayloadHeaderSizeV5 + constants.SaltSize + constants.IvSizeV5
+	if tamperOffset < len(decoded) {
+		decoded[tamperOffset] ^= 1
+	}
+
+	tampered := base64.StdEncoding.EncodeToString(decoded)
+	_, err = encryptor.Decrypt(tampered)
+	if err == nil {
+		t.Fatal("tampered ciphertext decrypted successfully")
+	}
+}
+
+func TestV5RejectsTamperedCipherId(t *testing.T) {
+	encryptor, err := New("VeryLongSecretKey!@#1234567890")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	encrypted, err := encryptor.Encrypt("cipher tamper test")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	decoded, err := base64.StdEncoding.DecodeString(encrypted)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// flip cipher ID byte
+	decoded[6] ^= 1
+	tampered := base64.StdEncoding.EncodeToString(decoded)
+	_, err = encryptor.Decrypt(tampered)
+	if err == nil {
+		t.Fatal("tampered cipher ID decrypted successfully")
+	}
+}
+
+func TestV5BinaryWithCompressionRoundTrip(t *testing.T) {
+	encryptor, err := New("VeryLongSecretKey!@#1234567890")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	plaintext := bytes.Repeat([]byte{0xAA, 0xBB, 0xCC, 0xDD}, 100)
+	level := 6
+	encrypted, err := encryptor.EncryptBytes(plaintext, &EncryptOptions{
+		CompressionLevel: &level,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	decoded, err := base64.StdEncoding.DecodeString(encrypted)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// compressed payload should not have raw flag set
+	if decoded[5]&byte(constants.PayloadFlagRaw) != 0 {
+		t.Fatal("raw flag must not be set for compressed payloads")
+	}
+
+	// binary flag should be set
+	if decoded[5]&byte(constants.PayloadFlagBinary) == 0 {
+		t.Fatal("binary flag must be set for binary input")
+	}
+
+	decrypted, err := encryptor.DecryptBytes(encrypted, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !bytes.Equal(decrypted, plaintext) {
+		t.Fatal("compressed binary round trip mismatch")
+	}
+}
+
+func TestV5FreshnessValidation(t *testing.T) {
+	encryptor, err := New("VeryLongSecretKey!@#1234567890")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	issuedAt := int64(1700000000)
+	encrypted, err := encryptor.EncryptWithOptions("freshness test", &EncryptOptions{
+		IssuedAtUnix: &issuedAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// should pass with generous max age
+	maxAge := int64(86400)
+	now := issuedAt + 100
+	_, err = encryptor.DecryptWithOptions(encrypted, &DecryptOptions{
+		MaxAgeSeconds:  &maxAge,
+		NowUnixSeconds: &now,
+	})
+	if err != nil {
+		t.Fatal("valid payload rejected by freshness check")
+	}
+
+	// should fail with tight max age
+	maxAge = int64(10)
+	now = issuedAt + 100
+	_, err = encryptor.DecryptWithOptions(encrypted, &DecryptOptions{
+		MaxAgeSeconds:  &maxAge,
+		NowUnixSeconds: &now,
+	})
+	if err == nil {
+		t.Fatal("expired v5 payload decrypted successfully")
+	}
+}
+
+func TestV5LegacyCompatibilityWithV4Payload(t *testing.T) {
+	encryptor, err := New("VeryLongSecretKey!@#1234567890")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// build a v4 payload using legacy path
+	legacyPayload := buildV4Payload(t, encryptor, []byte("legacy v4 data"))
+
+	// should decrypt successfully with default options
+	decrypted, err := encryptor.Decrypt(legacyPayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if decrypted != "legacy v4 data" {
+		t.Fatalf("legacy v4 round trip mismatch: %q", decrypted)
+	}
+
+	// should fail with strict legacy policy
+	allowLegacy := false
+	_, err = encryptor.DecryptWithOptions(legacyPayload, &DecryptOptions{
+		AllowLegacyPayloads: &allowLegacy,
+	})
+	if err == nil {
+		t.Fatal("strict legacy policy accepted v4 payload")
+	}
+}
+
+func buildV4Payload(t *testing.T, encryptor *K9Crypt, plaintext []byte) string {
+	t.Helper()
+
+	// build v4 header (18 bytes, no cipher ID)
+	issuedAt := int64(1700000000)
+	stepSeconds := uint32(300)
+	flags := byte(constants.PayloadFlagRaw) // not compressed, not binary
+
+	header := make([]byte, constants.PayloadHeaderSize)
+	copy(header, constants.PayloadMagic)
+	header[4] = constants.PayloadVersionV4
+	header[5] = flags
+	binary.BigEndian.PutUint32(header[6:10], stepSeconds)
+	binary.BigEndian.PutUint64(header[10:18], uint64(issuedAt))
+
+	metadata := &timeMetadata{
+		version:      constants.PayloadVersionV4,
+		flags:        flags,
+		cipherId:     0,
+		isBinary:     false,
+		isCompressed: false,
+		stepSeconds:  stepSeconds,
+		issuedAt:     issuedAt,
+	}
+
+	salt, err := secureRandomBytes(constants.SaltSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	key, err := encryptor.derivePayloadKey(salt, metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zeroBytes(key)
+
+	encryptedData, err := encryptor.aesEncryptor.EncryptVersioned(plaintext, key, header)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	body, err := createPayloadBody(header, salt, encryptedData.Ivs, encryptedData.Encrypted, encryptedData.Tag)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	integritySalt, err := secureRandomBytes(constants.Argon2SaltSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dataHash, err := macHash(body, integritySalt, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zeroBytes(dataHash)
+
+	payload, err := buildPayload(body, integritySalt, dataHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return payload
+}
+
+func TestHkdfExpandKeyConsistency(t *testing.T) {
+	masterKey := bytes.Repeat([]byte{0x42}, constants.KeySize)
+	salt := bytes.Repeat([]byte{0x55}, constants.SaltSize)
+	metadata := &timeMetadata{
+		stepSeconds: 300,
+		issuedAt:    1700000000,
+	}
+
+	key1, err := hkdfExpandKey(masterKey, salt, metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zeroBytes(key1)
+
+	key2, err := hkdfExpandKey(masterKey, salt, metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zeroBytes(key2)
+
+	if !bytes.Equal(key1, key2) {
+		t.Fatal("hkdfExpandKey produced different keys for same inputs")
+	}
+
+	// different time bucket should produce different key
+	metadata2 := &timeMetadata{
+		stepSeconds: 300,
+		issuedAt:    1700000300, // next bucket
+	}
+	key3, err := hkdfExpandKey(masterKey, salt, metadata2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zeroBytes(key3)
+
+	if bytes.Equal(key1, key3) {
+		t.Fatal("hkdfExpandKey produced same key for different time buckets")
+	}
+}
+
+func TestDeriveMasterKeyDeterministic(t *testing.T) {
+	secretKey := []byte("VeryLongSecretKey!@#1234567890")
+
+	key1, err := deriveMasterKey(secretKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zeroBytes(key1)
+
+	key2, err := deriveMasterKey(secretKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zeroBytes(key2)
+
+	if len(key1) != constants.KeySize {
+		t.Fatal("master key size mismatch")
+	}
+
+	if !bytes.Equal(key1, key2) {
+		t.Fatal("deriveMasterKey is not deterministic")
+	}
+}
+
+func TestV5FileRoundTripWithCipher(t *testing.T) {
+	encryptor, err := New("VeryLongSecretKey!@#1234567890")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cipherId := byte(constants.CipherChaCha20Poly1305)
+	plaintext := []byte("file payload with chacha20")
+	encrypted, err := encryptor.EncryptFile(plaintext, &EncryptFileOptions{
+		CipherId: &cipherId,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	decrypted, err := encryptor.DecryptFile(encrypted, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !bytes.Equal(decrypted, plaintext) {
+		t.Fatal("v5 file round trip with cipher mismatch")
+	}
 }

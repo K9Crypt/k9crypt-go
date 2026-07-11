@@ -5,32 +5,37 @@ import (
 )
 
 const (
-	PayloadCurrentVersion = 4
-	PayloadVersionV1      = 1
-	PayloadVersionV2      = 2
-	PayloadVersionV3      = 3
-	PayloadVersionV4      = 4
-	PayloadFlagsNone      = 0
-	PayloadFlagBinary     = 1
-	PayloadFlagRaw        = 2
-	PayloadSupportedFlags = PayloadFlagBinary | PayloadFlagRaw
-	PayloadHeaderSize     = 18
-	DefaultTimeStep       = 300
-	MaxTimeStep           = 86400
-	GeneratedKeySize      = 50
-	SaltSize              = 32
-	IvSize                = 16
-	KeySize               = 32
-	TagSize               = 16
-	Pbkdf2Iterations      = 600000
-	HashSeed              = 0xcafebabe
-	Argon2SaltSize        = 16
-	Argon2HashLength      = 64
-	Argon2Time            = 3
-	Argon2Memory          = 64 * 1024
-	Argon2Threads         = 4
-	CompressionLevel      = 0
-	BufferSize            = 4096
+	PayloadCurrentVersion  = 5
+	PayloadVersionV1       = 1
+	PayloadVersionV2       = 2
+	PayloadVersionV3       = 3
+	PayloadVersionV4       = 4
+	PayloadVersionV5       = 5
+	CipherAes256Gcm        = 0x00
+	CipherChaCha20Poly1305 = 0x01
+	PayloadFlagsNone       = 0
+	PayloadFlagBinary      = 1
+	PayloadFlagRaw         = 2
+	PayloadSupportedFlags  = PayloadFlagBinary | PayloadFlagRaw
+	PayloadHeaderSize      = 18
+	PayloadHeaderSizeV5    = 19
+	DefaultTimeStep        = 300
+	MaxTimeStep            = 86400
+	GeneratedKeySize       = 50
+	SaltSize               = 32
+	IvSize                 = 16
+	IvSizeV5               = 12
+	KeySize                = 32
+	TagSize                = 16
+	Pbkdf2Iterations       = 600000
+	HashSeed               = 0xcafebabe
+	Argon2SaltSize         = 16
+	Argon2HashLength       = 64
+	Argon2Time             = 3
+	Argon2Memory           = 64 * 1024
+	Argon2Threads          = 4
+	CompressionLevel       = 0
+	BufferSize             = 4096
 
 	MaxPlaintextSize     = 1024 * 1024 * 100
 	MaxBufferedFileSize  = 1024 * 1024 * 16
@@ -39,6 +44,10 @@ const (
 	MinV2PayloadSize     = PayloadHeaderSize + MinPayloadSize
 	LegacyMinPayloadSize = 1 + 4 + Argon2SaltSize + 4 + Argon2HashLength + 1
 	StreamBufferLimit    = 1024 * 1024 * 5
+
+	// v5: header(19) + salt(32) + iv(12) + min_ciphertext(1) + tag(16) + integritySalt(16) + dataHash(64) = 160
+	// v5: header(19) + salt(32) + iv(12) + tag(16) + integritySalt(16) + dataHash(64) = 159 (ciphertext can be empty)
+	MinV5PayloadSize = PayloadHeaderSizeV5 + SaltSize + IvSizeV5 + TagSize + Argon2SaltSize + Argon2HashLength
 )
 
 var (
@@ -49,6 +58,12 @@ var (
 	PayloadPepper  []byte
 	PayloadHmacKey []byte
 )
+
+// master key salt: "k9crypt:v5:master-key-salt:v1"
+var MasterKeySalt []byte
+
+// hkdf info prefix: "k9crypt:v5:hkdf:v1"
+var HkdfInfoPrefix []byte
 
 func init() {
 	var err error
@@ -72,6 +87,13 @@ func init() {
 	if err != nil {
 		panic(err)
 	}
+
+	MasterKeySalt, err = hex.DecodeString("6b3963727970743a76353a6d61737465722d6b65792d73616c743a7631")
+	if err != nil {
+		panic(err)
+	}
+
+	HkdfInfoPrefix = []byte("k9crypt:v5:hkdf:v1")
 }
 
 type AesMode string

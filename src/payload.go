@@ -17,6 +17,7 @@ const maxBase64PayloadLength = ((constants.MaxCiphertextSize + 2) / 3) * 4
 type timeMetadata struct {
 	version      byte
 	flags        byte
+	cipherId     byte
 	isBinary     bool
 	isCompressed bool
 	stepSeconds  uint32
@@ -32,6 +33,8 @@ type versionedPayload struct {
 	ivs           [][]byte
 	encrypted     []byte
 	tag           []byte
+	iv            []byte
+	ciphertext    []byte
 	integritySalt []byte
 	dataHash      []byte
 }
@@ -55,6 +58,15 @@ func createTimeHeader(options *EncryptOptions, isBinary bool, isCompressed bool)
 		return nil, nil, errors.New("invalid time step")
 	}
 
+	cipherId := byte(constants.CipherAes256Gcm)
+	if options != nil && options.CipherId != nil {
+		cipherId = *options.CipherId
+	}
+
+	if cipherId != constants.CipherAes256Gcm && cipherId != constants.CipherChaCha20Poly1305 {
+		return nil, nil, errors.New("unsupported cipher ID")
+	}
+
 	flags := byte(constants.PayloadFlagsNone)
 	if isBinary {
 		flags |= byte(constants.PayloadFlagBinary)
@@ -63,16 +75,19 @@ func createTimeHeader(options *EncryptOptions, isBinary bool, isCompressed bool)
 		flags |= byte(constants.PayloadFlagRaw)
 	}
 
-	header := make([]byte, constants.PayloadHeaderSize)
+	// v5 header: magic(4) + version(1) + flags(1) + cipherId(1) + stepSeconds(4) + issuedAt(8) = 19
+	header := make([]byte, constants.PayloadHeaderSizeV5)
 	copy(header, constants.PayloadMagic)
 	header[len(constants.PayloadMagic)] = byte(constants.PayloadCurrentVersion)
 	header[len(constants.PayloadMagic)+1] = flags
-	binary.BigEndian.PutUint32(header[6:10], stepSeconds)
-	binary.BigEndian.PutUint64(header[10:18], uint64(issuedAt))
+	header[len(constants.PayloadMagic)+2] = cipherId
+	binary.BigEndian.PutUint32(header[7:11], stepSeconds)
+	binary.BigEndian.PutUint64(header[11:19], uint64(issuedAt))
 
 	metadata := &timeMetadata{
 		version:      byte(constants.PayloadCurrentVersion),
 		flags:        flags,
+		cipherId:     cipherId,
 		isBinary:     isBinary,
 		isCompressed: isCompressed,
 		stepSeconds:  stepSeconds,
@@ -114,6 +129,98 @@ func hasVersionedPayload(data []byte) bool {
 	}
 
 	return bytes.Equal(data[:len(constants.PayloadMagic)], constants.PayloadMagic)
+}
+
+func isV5Payload(data []byte) bool {
+	if len(data) < len(constants.PayloadMagic)+1 {
+		return false
+	}
+
+	return hasVersionedPayload(data) && data[len(constants.PayloadMagic)] == constants.PayloadVersionV5
+}
+
+func parseV5Payload(data []byte) (*versionedPayload, error) {
+	if len(data) < constants.MinV5PayloadSize {
+		return nil, errors.New("payload too small")
+	}
+
+	header := data[:constants.PayloadHeaderSizeV5]
+	metadata, err := parseV5Header(header)
+	if err != nil {
+		return nil, err
+	}
+
+	trailerOffset := len(data) - constants.Argon2HashLength - constants.Argon2SaltSize
+	tagOffset := trailerOffset - constants.TagSize
+	saltOffset := constants.PayloadHeaderSizeV5
+	ivOffset := saltOffset + constants.SaltSize
+	ciphertextOffset := ivOffset + constants.IvSizeV5
+
+	if ciphertextOffset > tagOffset {
+		return nil, errors.New("payload too small")
+	}
+
+	payload := &versionedPayload{
+		version:       constants.PayloadVersionV5,
+		header:        header,
+		timeMetadata:  metadata,
+		body:          data[:trailerOffset],
+		salt:          data[saltOffset:ivOffset],
+		iv:            data[ivOffset:ciphertextOffset],
+		ciphertext:    data[ciphertextOffset:tagOffset],
+		tag:           data[tagOffset:trailerOffset],
+		integritySalt: data[trailerOffset : trailerOffset+constants.Argon2SaltSize],
+		dataHash:      data[trailerOffset+constants.Argon2SaltSize:],
+	}
+
+	return payload, nil
+}
+
+func parseV5Header(header []byte) (*timeMetadata, error) {
+	if len(header) < constants.PayloadHeaderSizeV5 {
+		return nil, errors.New("invalid payload header")
+	}
+
+	if !bytes.Equal(header[:len(constants.PayloadMagic)], constants.PayloadMagic) {
+		return nil, errors.New("invalid payload header")
+	}
+
+	version := header[len(constants.PayloadMagic)]
+	if version != constants.PayloadVersionV5 {
+		return nil, errors.New("unsupported payload version")
+	}
+
+	flags := header[len(constants.PayloadMagic)+1]
+	if flags&^byte(constants.PayloadSupportedFlags) != 0 {
+		return nil, errors.New("unsupported payload flags")
+	}
+
+	cipherId := header[len(constants.PayloadMagic)+2]
+	if cipherId != constants.CipherAes256Gcm && cipherId != constants.CipherChaCha20Poly1305 {
+		return nil, errors.New("unsupported cipher ID")
+	}
+
+	stepSeconds := binary.BigEndian.Uint32(header[7:11])
+	if stepSeconds < 1 || stepSeconds > constants.MaxTimeStep {
+		return nil, errors.New("invalid payload time step")
+	}
+
+	issuedAt := binary.BigEndian.Uint64(header[11:19])
+	if issuedAt > uint64(maxSafeInteger) {
+		return nil, errors.New("payload timestamp is too large")
+	}
+
+	metadata := &timeMetadata{
+		version:      version,
+		flags:        flags,
+		cipherId:     cipherId,
+		isBinary:     flags&byte(constants.PayloadFlagBinary) == byte(constants.PayloadFlagBinary),
+		isCompressed: flags&byte(constants.PayloadFlagRaw) != byte(constants.PayloadFlagRaw),
+		stepSeconds:  stepSeconds,
+		issuedAt:     int64(issuedAt),
+	}
+
+	return metadata, nil
 }
 
 func parseVersionedPayload(data []byte) (*versionedPayload, error) {
@@ -232,6 +339,7 @@ func parsePayloadHeader(header []byte) (*timeMetadata, error) {
 	metadata := &timeMetadata{
 		version:      version,
 		flags:        flags,
+		cipherId:     0,
 		isBinary:     flags&byte(constants.PayloadFlagBinary) == byte(constants.PayloadFlagBinary),
 		isCompressed: flags&byte(constants.PayloadFlagRaw) != byte(constants.PayloadFlagRaw),
 		stepSeconds:  stepSeconds,
@@ -280,8 +388,42 @@ func createPayloadBody(header []byte, salt []byte, ivs [][]byte, encrypted []byt
 	return body, nil
 }
 
+// v5 body: header(19) | salt(32) | iv(12) | ciphertext | tag(16)
+func createPayloadBodyV5(header []byte, salt []byte, iv []byte, ciphertext []byte, tag []byte) ([]byte, error) {
+	if len(header) != constants.PayloadHeaderSizeV5 {
+		return nil, errors.New("invalid payload header")
+	}
+
+	if len(salt) != constants.SaltSize {
+		return nil, errors.New("invalid payload salt")
+	}
+
+	if len(iv) != constants.IvSizeV5 {
+		return nil, errors.New("invalid payload IV")
+	}
+
+	if len(tag) != constants.TagSize {
+		return nil, errors.New("invalid encrypted payload")
+	}
+
+	body := make([]byte, constants.PayloadHeaderSizeV5+constants.SaltSize+constants.IvSizeV5+len(ciphertext)+constants.TagSize)
+	offset := 0
+	copy(body[offset:], header)
+	offset += constants.PayloadHeaderSizeV5
+	copy(body[offset:], salt)
+	offset += constants.SaltSize
+	copy(body[offset:], iv)
+	offset += constants.IvSizeV5
+	copy(body[offset:], ciphertext)
+	offset += len(ciphertext)
+	copy(body[offset:], tag)
+
+	return body, nil
+}
+
 func buildPayload(body []byte, integritySalt []byte, dataHash []byte) (string, error) {
-	if len(body) < constants.MinV2PayloadSize-constants.Argon2SaltSize-constants.Argon2HashLength {
+	minBodySize := constants.PayloadHeaderSizeV5 + constants.SaltSize + constants.IvSizeV5 + constants.TagSize
+	if len(body) < minBodySize {
 		return "", errors.New("invalid payload body")
 	}
 

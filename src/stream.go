@@ -33,6 +33,7 @@ type EncryptFileOptions struct {
 	CompressionLevel int
 	TimeStepSeconds  uint32
 	IssuedAtUnix     *int64
+	CipherId         *byte
 	OnProgress       func(ProgressInfo)
 }
 
@@ -48,6 +49,7 @@ type EncryptManyOptions struct {
 	CompressionLevel int
 	TimeStepSeconds  uint32
 	IssuedAtUnix     *int64
+	CipherId         *byte
 	Parallel         bool
 	BatchSize        int
 	OnProgress       func(BatchProgressInfo)
@@ -419,6 +421,7 @@ func encryptFileOptions(options *EncryptFileOptions) *EncryptOptions {
 		CompressionLevel: &level,
 		TimeStepSeconds:  options.TimeStepSeconds,
 		IssuedAtUnix:     options.IssuedAtUnix,
+		CipherId:         options.CipherId,
 	}
 }
 
@@ -445,6 +448,7 @@ func encryptManyOptions(options *EncryptManyOptions) *EncryptOptions {
 		CompressionLevel: &level,
 		TimeStepSeconds:  options.TimeStepSeconds,
 		IssuedAtUnix:     options.IssuedAtUnix,
+		CipherId:         options.CipherId,
 	}
 }
 
