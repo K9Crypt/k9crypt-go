@@ -2,11 +2,9 @@ package compression
 
 import (
 	"bytes"
-	"compress/flate"
-	"encoding/binary"
+	"compress/zlib"
 	"errors"
 	"fmt"
-	"hash/adler32"
 	"hash/crc32"
 	"io"
 
@@ -17,11 +15,6 @@ type ZlibCompressor struct {
 	level int
 }
 
-type limitedBuffer struct {
-	bytes.Buffer
-	limit int
-}
-
 func NewZlibCompressor() *ZlibCompressor {
 	return &ZlibCompressor{
 		level: constants.CompressionLevel,
@@ -29,12 +22,9 @@ func NewZlibCompressor() *ZlibCompressor {
 }
 
 func (z *ZlibCompressor) Compress(data []byte) ([]byte, error) {
-	compressed := bytes.NewBuffer(make([]byte, 0, 131072))
+	compressed := bytes.NewBuffer(nil)
 
-	zlibHeader := []byte{0x78, 0x9c}
-	compressed.Write(zlibHeader)
-
-	deflateWriter, err := flate.NewWriter(compressed, z.level)
+	deflateWriter, err := zlib.NewWriterLevel(compressed, z.level)
 	if err != nil {
 		return nil, errors.New("compression error")
 	}
@@ -50,11 +40,6 @@ func (z *ZlibCompressor) Compress(data []byte) ([]byte, error) {
 		return nil, errors.New("compression error")
 	}
 
-	checksum := adler32.Checksum(data)
-	checksumBytes := make([]byte, 4)
-	binary.BigEndian.PutUint32(checksumBytes, checksum)
-	compressed.Write(checksumBytes)
-
 	return compressed.Bytes(), nil
 }
 
@@ -67,41 +52,27 @@ func (z *ZlibCompressor) DecompressWithLimit(data []byte, limit int) ([]byte, er
 		return nil, errors.New("decompression error")
 	}
 
-	if data[0] != 0x78 {
-		return nil, errors.New("decompression error")
-	}
-
-	reader := bytes.NewReader(data[2 : len(data)-4])
-	deflateReader := flate.NewReader(reader)
-
-	decompressed := &limitedBuffer{limit: limit}
-	_, err := io.Copy(decompressed, deflateReader)
+	deflateReader, err := zlib.NewReader(bytes.NewReader(data))
 	if err != nil {
-		deflateReader.Close()
 		return nil, errors.New("decompression error")
 	}
+	defer deflateReader.Close()
 
-	err = deflateReader.Close()
+	var reader io.Reader = deflateReader
+	if limit >= 0 {
+		reader = io.LimitReader(deflateReader, int64(limit)+1)
+	}
+
+	decompressed, err := io.ReadAll(reader)
 	if err != nil {
 		return nil, errors.New("decompression error")
 	}
 
-	expectedChecksum := binary.BigEndian.Uint32(data[len(data)-4:])
-	actualChecksum := adler32.Checksum(decompressed.Bytes())
-
-	if expectedChecksum != actualChecksum {
-		return nil, errors.New("decompression error")
+	if limit >= 0 && len(decompressed) > limit {
+		return nil, errors.New("decompression output too large")
 	}
 
-	return decompressed.Bytes(), nil
-}
-
-func (b *limitedBuffer) Write(p []byte) (int, error) {
-	if b.limit >= 0 && b.Len()+len(p) > b.limit {
-		return 0, errors.New("decompression output too large")
-	}
-
-	return b.Buffer.Write(p)
+	return decompressed, nil
 }
 
 func (z *ZlibCompressor) validateInput(data []byte) error {
@@ -113,7 +84,7 @@ func (z *ZlibCompressor) validateInput(data []byte) error {
 		return errors.New("input data cannot be empty")
 	}
 
-	if len(data) > 1024*1024*100 {
+	if len(data) > constants.MaxPlaintextSize {
 		return errors.New("input data too large")
 	}
 
@@ -150,9 +121,9 @@ func (z *ZlibCompressor) CalculateCrc32(data []byte) uint32 {
 }
 
 func (z *ZlibCompressor) SetLevel(level int) error {
-	if level < flate.NoCompression || level > flate.BestCompression {
+	if level < zlib.NoCompression || level > zlib.BestCompression {
 		return fmt.Errorf("invalid compression level: must be between %d and %d",
-			flate.NoCompression, flate.BestCompression)
+			zlib.NoCompression, zlib.BestCompression)
 	}
 	z.level = level
 	return nil

@@ -194,7 +194,7 @@ func (s *Sha512Hasher) validateInput(data []byte) error {
 		return errors.New("input data cannot be empty")
 	}
 
-	if len(data) > 1024*1024*10 {
+	if len(data) > constants.MaxPlaintextSize {
 		return errors.New("input data too large")
 	}
 

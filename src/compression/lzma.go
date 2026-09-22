@@ -9,15 +9,21 @@ import (
 	"github.com/K9Crypt/k9crypt-go/src/constants"
 )
 
+const (
+	matchMarker = 0x80
+	// escapeMarker prefixes literals that would otherwise look like a match marker
+	escapeMarker = 0x7f
+	// match distances travel as uint16, so the match window cannot exceed that
+	maxMatchDistance = 1<<16 - 1
+)
+
 type LzmaCompressor struct {
-	dictionary []byte
 	windowSize int
 	hashTable  map[uint32][]int
 }
 
 func NewLzmaCompressor() *LzmaCompressor {
 	return &LzmaCompressor{
-		dictionary: make([]byte, 1<<17),
 		windowSize: 1 << 17,
 		hashTable:  make(map[uint32][]int),
 	}
@@ -53,7 +59,7 @@ func (lzma *LzmaCompressor) Decompress(data []byte) ([]byte, error) {
 	}
 
 	remaining := make([]byte, len(data)-13)
-	_, err = reader.Read(remaining)
+	_, err = io.ReadFull(reader, remaining)
 	if err != nil {
 		return nil, errors.New("decompression error")
 	}
@@ -161,34 +167,43 @@ func (lzma *LzmaCompressor) simpleDecompress(data []byte, originalSize int) ([]b
 			break
 		}
 
-		if controlByte&0x80 == 0 {
-			result.WriteByte(controlByte)
+		if controlByte == escapeMarker {
+			literal, readErr := reader.ReadByte()
+			if readErr != nil {
+				break
+			}
+			result.WriteByte(literal)
+			continue
 		}
-		if controlByte&0x80 != 0 {
-			lengthByte, err := reader.ReadByte()
-			if err != nil {
-				break
-			}
 
-			distanceBytes := make([]byte, 2)
-			_, err = reader.Read(distanceBytes)
-			if err != nil {
-				break
-			}
+		if controlByte&matchMarker == 0 {
+			result.WriteByte(controlByte)
+			continue
+		}
 
-			length := int(lengthByte) + 3
-			distance := int(binary.LittleEndian.Uint16(distanceBytes))
+		lengthByte, err := reader.ReadByte()
+		if err != nil {
+			break
+		}
 
-			if distance > result.Len() {
-				break
-			}
+		distanceBytes := make([]byte, 2)
+		_, err = io.ReadFull(reader, distanceBytes)
+		if err != nil {
+			break
+		}
 
-			for i := 0; i < length && result.Len() < originalSize; i++ {
-				resultBytes := result.Bytes()
-				pos := len(resultBytes) - distance
-				if pos >= 0 && pos < len(resultBytes) {
-					result.WriteByte(resultBytes[pos])
-				}
+		length := int(lengthByte) + 3
+		distance := int(binary.LittleEndian.Uint16(distanceBytes))
+
+		if distance > result.Len() {
+			break
+		}
+
+		for i := 0; i < length && result.Len() < originalSize; i++ {
+			resultBytes := result.Bytes()
+			pos := len(resultBytes) - distance
+			if pos >= 0 && pos < len(resultBytes) {
+				result.WriteByte(resultBytes[pos])
 			}
 		}
 	}
@@ -218,7 +233,7 @@ func (lzma *LzmaCompressor) findLongestMatch(data []byte, pos int) Match {
 
 	bestLength := 0
 	bestDistance := 0
-	maxDistance := 131072
+	maxDistance := maxMatchDistance
 
 	if pos < maxDistance {
 		maxDistance = pos
@@ -232,8 +247,8 @@ func (lzma *LzmaCompressor) findLongestMatch(data []byte, pos int) Match {
 
 		length := 0
 		maxLength := len(data) - pos
-		if maxLength > 255 {
-			maxLength = 255
+		if maxLength > 258 {
+			maxLength = 258
 		}
 
 		for length < maxLength {
@@ -261,11 +276,15 @@ func (lzma *LzmaCompressor) findLongestMatch(data []byte, pos int) Match {
 }
 
 func (lzma *LzmaCompressor) encodeLiteral(writer *bytes.Buffer, literal byte) {
+	if literal == escapeMarker || literal&matchMarker != 0 {
+		writer.WriteByte(escapeMarker)
+	}
+
 	writer.WriteByte(literal)
 }
 
 func (lzma *LzmaCompressor) encodeMatch(writer *bytes.Buffer, length int, distance int) {
-	controlByte := byte(0x80)
+	controlByte := byte(matchMarker)
 	writer.WriteByte(controlByte)
 
 	lengthByte := byte(length - 3)
@@ -300,7 +319,7 @@ func (lzma *LzmaCompressor) validateInput(data []byte) error {
 		return errors.New("input data cannot be empty")
 	}
 
-	if len(data) > 1024*1024*100 {
+	if len(data) > constants.MaxPlaintextSize {
 		return errors.New("input data too large")
 	}
 

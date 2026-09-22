@@ -2,17 +2,17 @@
 
 # K9Crypt Go
 
-K9Crypt Go is a production-focused encryption module with a V5 AEAD payload format, authenticated metadata, cipher selection (AES-256-GCM / ChaCha20-Poly1305), master key derivation with HKDF expansion, bounded batch processing, and safe defaults for low-latency application encryption.
+K9Crypt Go is a production-focused encryption module with a V5 AEAD payload format, authenticated metadata, cipher selection (AES-256-GCM / ChaCha20-Poly1305), PBKDF2 master key derivation with HMAC-SHA512 message key expansion, bounded batch processing, and safe defaults for low-latency application encryption.
 
 ## Key Features
 
 - **V5 AEAD format** - single-pass authenticated encryption with a 19-byte header and 12-byte IV
 - **Cipher selection** - AES-256-GCM (default) or ChaCha20-Poly1305 via `CipherId` option
-- **Master key + HKDF** - PBKDF2 master key derivation with HMAC-SHA512 per-message key expansion
+- **Master key + message keys** - PBKDF2 master key derivation with a single HMAC-SHA512 expansion per message
 - **Backward compatible** - transparently decrypts legacy V1-V4 payloads
 - **Authenticated metadata** - magic, version, flags, cipher ID, time step, and issue time bound to ciphertext via AAD
 - **Freshness validation** - optional max-age and clock-skew enforcement on decrypt
-- **Batch operations** - sequential and parallel batch encrypt/decrypt with progress callbacks
+- **Batch operations** - sequential and parallel batch encrypt/decrypt with progress callbacks; `BatchSize` is clamped to `2`
 - **Compression support** - optional zlib compression with configurable level
 
 ## Payload Format (V5)
@@ -23,7 +23,7 @@ header(19) | salt(32) | iv(12) | ciphertext(N) | tag(16) | integritySalt(16) | d
 header: magic(4) | version(1) | flags(1) | cipherId(1) | stepSeconds(4) | issuedAt(8)
 ```
 
-The per-message key is derived via HKDF expansion from the master key, salt, and time metadata. The master key is derived once via PBKDF2-HMAC-SHA512 from the secret key and a fixed salt, then cached for subsequent operations.
+The per-message key is derived from the master key, salt, and time metadata with a single HMAC-SHA512 pass over that input. This is not RFC 5869 HKDF (there is no extract/expand split); the exact byte layout is wire format and must not change. The master key is derived once via PBKDF2-HMAC-SHA512 from the secret key and a fixed salt, then cached for subsequent operations.
 
 ### Cipher IDs
 
@@ -36,10 +36,10 @@ The per-message key is derived via HKDF expansion from the master key, salt, and
 
 The decrypt path automatically detects the payload version and dispatches accordingly:
 
-- **V5** - AEAD decrypt with HKDF-expanded key
+- **V5** - AEAD decrypt with an HMAC-SHA512-expanded message key
 - **V1-V4** - legacy 5-cipher-chain decrypt with PBKDF2-derived key
 
-Legacy payloads can be rejected by setting `AllowLegacyPayloads: false` in `DecryptOptions`.
+Legacy payloads can be rejected by setting `AllowLegacyPayloads: false` in `DecryptOptions`. They are accepted by default for compatibility, but their key derivation (PBKDF2/Argon2) runs before anything is authenticated, so decrypting untrusted input is CPU- and memory-heavy; at most 4 such derivations run at once and the rest wait. Disable legacy payloads when the input is not trusted.
 
 ## Installation
 
@@ -142,6 +142,8 @@ encrypted, err := encryptor.EncryptWithOptions("compressible payload", &k9crypt.
     CompressionLevel: &level,
 })
 ```
+
+Levels are `0-9`; `0` (the default) stores the payload raw, any higher level compresses it with zlib before encryption. The deflate stream is embedded in the payload and the level is not recorded, so any level can decrypt any other.
 
 ### Cipher Selection (V5)
 
@@ -293,7 +295,7 @@ plaintext, err := encryptor.DecryptWithOptions(ciphertext, &k9crypt.DecryptOptio
 
 1. Master key is derived once via PBKDF2-HMAC-SHA512 (600,000 iterations) from the secret key and a fixed salt, then cached
 2. Per-message: random 32-byte salt and 12-byte IV are generated
-3. Per-message key is derived via HMAC-SHA512 (HKDF expansion) from master key, salt, and time bucket metadata
+3. Per-message key is derived with a single HMAC-SHA512 pass over the master key, salt, and time bucket metadata (not RFC 5869 HKDF)
 4. Plaintext is encrypted with the selected AEAD cipher (AES-256-GCM or ChaCha20-Poly1305) using the header as AAD
 5. Body is authenticated via HMAC-SHA512 with the per-message key
 6. Final payload is base64-encoded
@@ -301,7 +303,7 @@ plaintext, err := encryptor.DecryptWithOptions(ciphertext, &k9crypt.DecryptOptio
 ### V5 Decryption Flow
 
 1. Payload version is detected from the header
-2. V5 payloads: freshness validation, master key derivation, HKDF key expansion, MAC verification, AEAD decrypt
+2. V5 payloads: freshness validation, master key derivation, message key expansion, MAC verification, AEAD decrypt
 3. Legacy V1-V4 payloads: policy check, hash/MAC verification, key derivation, 5-cipher-chain decrypt
 
 ### Key Zeroization

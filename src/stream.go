@@ -294,6 +294,9 @@ func (k *K9Crypt) decryptManyParallel(ciphertextArray []string, options *Decrypt
 }
 
 func (k *K9Crypt) decryptLegacyFilePayload(decodedData []byte, options *DecryptFileOptions) ([]byte, error) {
+	release := acquireLegacyDerivationSlot()
+	defer release()
+
 	if len(decodedData) < constants.LegacyMinPayloadSize+4 {
 		return nil, errors.New("stream decryption failed")
 	}
