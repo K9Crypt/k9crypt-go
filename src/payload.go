@@ -46,7 +46,7 @@ func createTimeHeader(options *EncryptOptions, isBinary bool, isCompressed bool)
 	}
 
 	if issuedAt < 0 || issuedAt > maxSafeInteger {
-		return nil, nil, errors.New("invalid issuedAt")
+		return nil, nil, optionError("invalid issuedAt")
 	}
 
 	stepSeconds := uint32(constants.DefaultTimeStep)
@@ -55,7 +55,7 @@ func createTimeHeader(options *EncryptOptions, isBinary bool, isCompressed bool)
 	}
 
 	if stepSeconds < 1 || stepSeconds > constants.MaxTimeStep {
-		return nil, nil, errors.New("invalid time step")
+		return nil, nil, optionError("invalid time step")
 	}
 
 	cipherId := byte(constants.CipherAes256Gcm)
@@ -64,7 +64,7 @@ func createTimeHeader(options *EncryptOptions, isBinary bool, isCompressed bool)
 	}
 
 	if cipherId != constants.CipherAes256Gcm && cipherId != constants.CipherChaCha20Poly1305 {
-		return nil, nil, errors.New("unsupported cipher ID")
+		return nil, nil, optionError("unsupported cipher ID")
 	}
 
 	flags := byte(constants.PayloadFlagsNone)
@@ -224,6 +224,16 @@ func parseV5Header(header []byte) (*timeMetadata, error) {
 }
 
 func parseVersionedPayload(data []byte) (*versionedPayload, error) {
+	if len(data) < len(constants.PayloadMagic)+1 {
+		return nil, errors.New("payload too small")
+	}
+
+	// known magic with an unsupported version must be rejected, never parsed as V1
+	version := data[len(constants.PayloadMagic)]
+	if version != constants.PayloadVersionV2 && version != constants.PayloadVersionV3 && version != constants.PayloadVersionV4 {
+		return nil, errors.New("unsupported payload version")
+	}
+
 	if len(data) < constants.MinV2PayloadSize {
 		return nil, errors.New("payload too small")
 	}
@@ -457,12 +467,12 @@ func validateFreshness(payload *versionedPayload, options *DecryptOptions) error
 
 	maxAgeSeconds := *options.MaxAgeSeconds
 	if maxAgeSeconds < 0 || maxAgeSeconds > maxSafeInteger {
-		return errors.New("invalid maxAgeSeconds")
+		return optionError("invalid maxAgeSeconds")
 	}
 
 	allowedClockSkewSeconds := options.AllowedClockSkewSeconds
 	if allowedClockSkewSeconds < 0 || allowedClockSkewSeconds > maxSafeInteger {
-		return errors.New("invalid allowedClockSkewSeconds")
+		return optionError("invalid allowedClockSkewSeconds")
 	}
 
 	nowUnixSeconds := time.Now().Unix()
@@ -471,7 +481,7 @@ func validateFreshness(payload *versionedPayload, options *DecryptOptions) error
 	}
 
 	if nowUnixSeconds < 0 || nowUnixSeconds > maxSafeInteger {
-		return errors.New("invalid nowUnixSeconds")
+		return optionError("invalid nowUnixSeconds")
 	}
 
 	issuedAt := payload.timeMetadata.issuedAt
@@ -486,10 +496,38 @@ func validateFreshness(payload *versionedPayload, options *DecryptOptions) error
 	return nil
 }
 
+// upper bound of payload versions whose integrity tag is not keyed:
+// V1/V2 authenticate with a compile-time HMAC key + Argon2id, so anyone can
+// recompute a valid digest without any secret; they are opt-in only
+const keylessIntegrityMaxVersion = constants.PayloadVersionV2
+
 func legacyPayloadsAllowed(options *DecryptOptions) bool {
 	if options == nil || options.AllowLegacyPayloads == nil {
 		return true
 	}
 
 	return *options.AllowLegacyPayloads
+}
+
+func insecureLegacyPayloadsAllowed(options *DecryptOptions) bool {
+	return options != nil && options.AllowInsecureLegacyPayloads != nil && *options.AllowInsecureLegacyPayloads
+}
+
+func validateLegacyPolicy(payload *versionedPayload, options *DecryptOptions) error {
+	if payload != nil && payload.version <= keylessIntegrityMaxVersion {
+		if !insecureLegacyPayloadsAllowed(options) {
+			return errors.New("unsupported payload format")
+		}
+		return nil
+	}
+
+	if legacyPayloadsAllowed(options) {
+		return nil
+	}
+
+	if payload != nil && payload.version < constants.PayloadCurrentVersion {
+		return errors.New("previous payload format is disabled")
+	}
+
+	return nil
 }

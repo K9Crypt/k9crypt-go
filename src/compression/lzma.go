@@ -47,6 +47,20 @@ func (lzma *LzmaCompressor) Compress(data []byte) ([]byte, error) {
 }
 
 func (lzma *LzmaCompressor) Decompress(data []byte) ([]byte, error) {
+	return lzma.DecompressWithLimit(data, constants.MaxDecompressedSize)
+}
+
+func (lzma *LzmaCompressor) DecompressWithLimit(data []byte, limit int) ([]byte, error) {
+	if limit < 1 {
+		return nil, errors.New("decompression error")
+	}
+
+	// never allow a caller to raise the ceiling above the configured hard limit
+	budget := limit
+	if budget > constants.MaxDecompressedSize {
+		budget = constants.MaxDecompressedSize
+	}
+
 	if len(data) < 13 {
 		return nil, errors.New("decompression error")
 	}
@@ -56,6 +70,10 @@ func (lzma *LzmaCompressor) Decompress(data []byte) ([]byte, error) {
 	originalSize, err := lzma.readHeader(reader)
 	if err != nil {
 		return nil, errors.New("decompression error")
+	}
+
+	if originalSize > budget {
+		return nil, errors.New("decompression output too large")
 	}
 
 	remaining := make([]byte, len(data)-13)
@@ -124,7 +142,7 @@ func (lzma *LzmaCompressor) readHeader(reader io.Reader) (int, error) {
 	}
 
 	originalSize := binary.LittleEndian.Uint64(uncompressedSizeBytes)
-	if originalSize > uint64(constants.MaxPlaintextSize) {
+	if originalSize > uint64(constants.MaxDecompressedSize) {
 		return 0, errors.New("LZMA output too large")
 	}
 

@@ -2,3 +2,4 @@ test.go
 AGENT.md
 .commandcode
 test/
+cryptanalysis/out/

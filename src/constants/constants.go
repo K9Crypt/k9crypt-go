@@ -37,16 +37,18 @@ const (
 	CompressionLevel       = 0
 	BufferSize             = 4096
 
-	MaxPlaintextSize     = 1024 * 1024 * 100
-	MaxBufferedFileSize  = 1024 * 1024 * 16
-	MaxCiphertextSize    = 1024 * 1024 * 200
+	MaxPlaintextSize    = 1024 * 1024 * 100
+	MaxBufferedFileSize = 1024 * 1024 * 16
+	MaxCiphertextSize   = 1024 * 1024 * 200
+	// hard ceiling for decompressed output; bounds decompression-bomb memory use
+	MaxDecompressedSize  = 1024 * 1024 * 100
 	MinPayloadSize       = SaltSize + 5*IvSize + 1 + TagSize + Argon2SaltSize + Argon2HashLength
 	MinV2PayloadSize     = PayloadHeaderSize + MinPayloadSize
 	LegacyMinPayloadSize = 1 + 4 + Argon2SaltSize + 4 + Argon2HashLength + 1
 	StreamBufferLimit    = 1024 * 1024 * 5
 
-	// v5: header(19) + salt(32) + iv(12) + min_ciphertext(1) + tag(16) + integritySalt(16) + dataHash(64) = 160
-	// v5: header(19) + salt(32) + iv(12) + tag(16) + integritySalt(16) + dataHash(64) = 159 (ciphertext can be empty)
+	// v5: header(19) + salt(32) + iv(12) + tag(16) + integritySalt(16) + dataHash(64) = 159
+	// the ciphertext may be 0 bytes (empty plaintext), so 159 is the real lower bound
 	MinV5PayloadSize = PayloadHeaderSizeV5 + SaltSize + IvSizeV5 + TagSize + Argon2SaltSize + Argon2HashLength
 )
 

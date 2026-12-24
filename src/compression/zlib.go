@@ -44,10 +44,20 @@ func (z *ZlibCompressor) Compress(data []byte) ([]byte, error) {
 }
 
 func (z *ZlibCompressor) Decompress(data []byte) ([]byte, error) {
-	return z.DecompressWithLimit(data, constants.MaxPlaintextSize)
+	return z.DecompressWithLimit(data, constants.MaxDecompressedSize)
 }
 
 func (z *ZlibCompressor) DecompressWithLimit(data []byte, limit int) ([]byte, error) {
+	if limit < 1 {
+		return nil, errors.New("decompression error")
+	}
+
+	// never allow a caller to raise the ceiling above the configured hard limit
+	budget := limit
+	if budget > constants.MaxDecompressedSize {
+		budget = constants.MaxDecompressedSize
+	}
+
 	if len(data) < 6 {
 		return nil, errors.New("decompression error")
 	}
@@ -58,17 +68,13 @@ func (z *ZlibCompressor) DecompressWithLimit(data []byte, limit int) ([]byte, er
 	}
 	defer deflateReader.Close()
 
-	var reader io.Reader = deflateReader
-	if limit >= 0 {
-		reader = io.LimitReader(deflateReader, int64(limit)+1)
-	}
-
+	reader := io.LimitReader(deflateReader, int64(budget)+1)
 	decompressed, err := io.ReadAll(reader)
 	if err != nil {
 		return nil, errors.New("decompression error")
 	}
 
-	if limit >= 0 && len(decompressed) > limit {
+	if len(decompressed) > budget {
 		return nil, errors.New("decompression output too large")
 	}
 

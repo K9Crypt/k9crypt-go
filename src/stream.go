@@ -38,11 +38,12 @@ type EncryptFileOptions struct {
 }
 
 type DecryptFileOptions struct {
-	MaxAgeSeconds           *int64
-	AllowedClockSkewSeconds int64
-	NowUnixSeconds          *int64
-	AllowLegacyPayloads     *bool
-	OnProgress              func(ProgressInfo)
+	MaxAgeSeconds               *int64
+	AllowedClockSkewSeconds     int64
+	NowUnixSeconds              *int64
+	AllowLegacyPayloads         *bool
+	AllowInsecureLegacyPayloads *bool
+	OnProgress                  func(ProgressInfo)
 }
 
 type EncryptManyOptions struct {
@@ -56,14 +57,15 @@ type EncryptManyOptions struct {
 }
 
 type DecryptManyOptions struct {
-	MaxAgeSeconds           *int64
-	AllowedClockSkewSeconds int64
-	NowUnixSeconds          *int64
-	AllowLegacyPayloads     *bool
-	SkipInvalid             bool
-	Parallel                bool
-	BatchSize               int
-	OnProgress              func(BatchProgressInfo)
+	MaxAgeSeconds               *int64
+	AllowedClockSkewSeconds     int64
+	NowUnixSeconds              *int64
+	AllowLegacyPayloads         *bool
+	AllowInsecureLegacyPayloads *bool
+	SkipInvalid                 bool
+	Parallel                    bool
+	BatchSize                   int
+	OnProgress                  func(BatchProgressInfo)
 }
 
 func (k *K9Crypt) EncryptFile(plaintext []byte, options *EncryptFileOptions) (string, error) {
@@ -78,7 +80,7 @@ func (k *K9Crypt) EncryptFile(plaintext []byte, options *EncryptFileOptions) (st
 
 	encrypted, err := k.EncryptBytes(input, encryptFileOptions(options))
 	if err != nil {
-		return "", errors.New("stream encryption failed")
+		return "", fail(err, "stream encryption failed")
 	}
 
 	if options != nil && options.OnProgress != nil {
@@ -96,9 +98,9 @@ func (k *K9Crypt) DecryptFile(encryptedData string, options *DecryptFileOptions)
 
 	decryptOptions := decryptFileOptions(options)
 	if hasVersionedPayload(decodedData) {
-		plaintext, err := k.decryptDecodedBytes(decodedData, decryptOptions)
+		plaintext, err := k.decryptDecodedBytes(decodedData, decryptOptions, constants.MaxBufferedFileSize)
 		if err != nil {
-			return nil, errors.New("stream decryption failed")
+			return nil, fail(err, "stream decryption failed")
 		}
 
 		if len(plaintext) > constants.MaxBufferedFileSize {
@@ -112,7 +114,7 @@ func (k *K9Crypt) DecryptFile(encryptedData string, options *DecryptFileOptions)
 		return plaintext, nil
 	}
 
-	if !legacyPayloadsAllowed(decryptOptions) {
+	if !insecureLegacyPayloadsAllowed(decryptOptions) {
 		return nil, errors.New("stream decryption failed")
 	}
 
@@ -120,7 +122,7 @@ func (k *K9Crypt) DecryptFile(encryptedData string, options *DecryptFileOptions)
 		return k.decryptLegacyFilePayload(decodedData, options)
 	}
 
-	plaintext, err := k.decryptLegacyV1Payload(decodedData)
+	plaintext, err := k.decryptLegacyV1Payload(decodedData, constants.MaxBufferedFileSize)
 	if err == nil {
 		if len(plaintext) > constants.MaxBufferedFileSize {
 			return nil, errors.New("stream decryption failed")
@@ -168,7 +170,7 @@ func (k *K9Crypt) encryptManySequential(dataArray []string, options *EncryptMany
 	for i, data := range dataArray {
 		encrypted, err := k.EncryptWithOptions(data, encryptOptions)
 		if err != nil {
-			return nil, errors.New("encryption failed")
+			return nil, fail(err, "encryption failed")
 		}
 
 		results[i] = encrypted
@@ -203,7 +205,9 @@ func (k *K9Crypt) encryptManyParallel(dataArray []string, options *EncryptManyOp
 				encrypted, err := k.EncryptWithOptions(plaintext, encryptManyOptions(options))
 				if err != nil {
 					mu.Lock()
-					batchErr = errors.New("encryption failed")
+					if batchErr == nil || isOptionError(err) {
+						batchErr = fail(err, "encryption failed")
+					}
 					mu.Unlock()
 					return
 				}
@@ -230,6 +234,9 @@ func (k *K9Crypt) decryptManySequential(ciphertextArray []string, options *Decry
 	for i, ciphertext := range ciphertextArray {
 		decrypted, err := k.DecryptWithOptions(ciphertext, decryptOptions)
 		if err != nil {
+			if isOptionError(err) {
+				return nil, err
+			}
 			if options != nil && options.SkipInvalid {
 				results[i] = ""
 				reportBatchProgress(optionDecryptProgress(options), i+1, total)
@@ -269,12 +276,20 @@ func (k *K9Crypt) decryptManyParallel(ciphertextArray []string, options *Decrypt
 
 				decrypted, err := k.DecryptWithOptions(encrypted, decryptManyOptions(options))
 				if err != nil {
+					if isOptionError(err) {
+						mu.Lock()
+						batchErr = err
+						mu.Unlock()
+						return
+					}
 					if options != nil && options.SkipInvalid {
 						results[index] = ""
 						return
 					}
 					mu.Lock()
-					batchErr = errors.New("decryption failed")
+					if batchErr == nil {
+						batchErr = errors.New("decryption failed")
+					}
 					mu.Unlock()
 					return
 				}
@@ -381,7 +396,12 @@ func (k *K9Crypt) decryptLegacyFilePayload(decodedData []byte, options *DecryptF
 		return nil, errors.New("stream decryption failed")
 	}
 
-	keys, err := k.deriveKeys(k.secretKey, salt)
+	secretKey := k.secretKeySnapshot()
+	if len(secretKey) == 0 {
+		return nil, errors.New("stream decryption failed")
+	}
+	keys, err := k.deriveKeys(secretKey, salt)
+	zeroBytes(secretKey)
 	if err != nil {
 		return nil, errors.New("stream decryption failed")
 	}
@@ -393,7 +413,8 @@ func (k *K9Crypt) decryptLegacyFilePayload(decodedData []byte, options *DecryptF
 			return nil, errors.New("stream decryption failed")
 		}
 
-		decompressedChunk, decompressErr := k.decompressData(decryptedChunk)
+		remaining := constants.MaxBufferedFileSize - result.Len()
+		decompressedChunk, decompressErr := k.decompressDataWithLimit(decryptedChunk, remaining)
 		if decompressErr != nil {
 			return nil, errors.New("stream decryption failed")
 		}
@@ -434,10 +455,11 @@ func decryptFileOptions(options *DecryptFileOptions) *DecryptOptions {
 	}
 
 	return &DecryptOptions{
-		MaxAgeSeconds:           options.MaxAgeSeconds,
-		AllowedClockSkewSeconds: options.AllowedClockSkewSeconds,
-		NowUnixSeconds:          options.NowUnixSeconds,
-		AllowLegacyPayloads:     options.AllowLegacyPayloads,
+		MaxAgeSeconds:               options.MaxAgeSeconds,
+		AllowedClockSkewSeconds:     options.AllowedClockSkewSeconds,
+		NowUnixSeconds:              options.NowUnixSeconds,
+		AllowLegacyPayloads:         options.AllowLegacyPayloads,
+		AllowInsecureLegacyPayloads: options.AllowInsecureLegacyPayloads,
 	}
 }
 
@@ -461,10 +483,11 @@ func decryptManyOptions(options *DecryptManyOptions) *DecryptOptions {
 	}
 
 	return &DecryptOptions{
-		MaxAgeSeconds:           options.MaxAgeSeconds,
-		AllowedClockSkewSeconds: options.AllowedClockSkewSeconds,
-		NowUnixSeconds:          options.NowUnixSeconds,
-		AllowLegacyPayloads:     options.AllowLegacyPayloads,
+		MaxAgeSeconds:               options.MaxAgeSeconds,
+		AllowedClockSkewSeconds:     options.AllowedClockSkewSeconds,
+		NowUnixSeconds:              options.NowUnixSeconds,
+		AllowLegacyPayloads:         options.AllowLegacyPayloads,
+		AllowInsecureLegacyPayloads: options.AllowInsecureLegacyPayloads,
 	}
 }
 
